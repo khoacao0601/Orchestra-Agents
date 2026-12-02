@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NewsroomStateAnnotation } from '../../langgraph/newsroomState.js';
 import { createNewsroomGraph } from '../../langgraph/newsroomGraph.js';
 import { BaseAgent } from '../../agents/BaseAgent.js';
+import { WebScoutAgent } from '../../agents/WebScoutAgent.js';
 import * as configModule from '../../config.js';
 
 // Mock config module to control AI client behavior (null for Demo Mode)
@@ -128,7 +129,7 @@ describe('LangGraph Newsroom State & Pipeline Workflow', () => {
       expect(finalState.publishedArticles[0].categoryLabel).toBe('Weather & Climate');
     });
 
-    it('should execute chained topic nodes (economy -> politics -> weather) when targetCategory is "all"', async () => {
+    it('should execute topic nodes in parallel (fan-out/fan-in) without duplicates when targetCategory is "all"', async () => {
       const updateAgentState = vi.fn();
       const graph = createNewsroomGraph(() => {}, updateAgentState);
 
@@ -146,6 +147,95 @@ describe('LangGraph Newsroom State & Pipeline Workflow', () => {
       expect(finalState.topicInsights.economy).toBeDefined();
       expect(finalState.topicInsights.politics).toBeDefined();
       expect(finalState.topicInsights.weather).toBeDefined();
+      expect(finalState.publishedArticles.length).toBeGreaterThan(0);
+
+      // Ensure no duplicate article IDs or titles in published output
+      const ids = finalState.publishedArticles.map((a) => a.id);
+      expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    it('should not duplicate filteredArticles across specialists when targetCategory is "all" and a specialist matches 0 articles', async () => {
+      const scoutSpy = vi.spyOn(WebScoutAgent.prototype, 'scoutNews').mockResolvedValue([
+        {
+          id: 'econ-only-1',
+          title: 'Central Bank Rate Decision',
+          snippet: 'Rates held steady amid cooling inflation.',
+          source: 'Reuters',
+          publishedAt: new Date().toISOString(),
+          rawCategory: 'Economy',
+          trustScore: 90,
+          factCheckRating: 'Verified'
+        }
+      ]);
+
+      const updateAgentState = vi.fn();
+      const graph = createNewsroomGraph(() => {}, updateAgentState);
+
+      const finalState = await graph.invoke({
+        topic: 'Global Breaking News',
+        targetCategory: 'all',
+        targetRegion: 'Global',
+        targetLanguage: 'en'
+      });
+
+      expect(finalState.topicInsights.economy.length).toBe(1);
+      expect(finalState.topicInsights.politics).toEqual([]);
+      expect(finalState.topicInsights.weather).toEqual([]);
+      expect(finalState.translatedArticles.length).toBe(1);
+      expect(finalState.publishedArticles.length).toBe(1);
+
+      scoutSpy.mockRestore();
+    });
+
+    it('should respect active/inactive specialist nodes when topology is provided', async () => {
+      const updateAgentState = vi.fn();
+      const topology = {
+        nodes: [
+          { id: 'topic_economy', active: true },
+          { id: 'topic_politics', active: false },
+          { id: 'topic_weather', active: true }
+        ]
+      };
+
+      const graph = createNewsroomGraph(() => {}, updateAgentState, topology);
+
+      const finalState = await graph.invoke({
+        topic: 'Global Breaking News Round-Up',
+        targetCategory: 'all',
+        targetRegion: 'Global',
+        targetLanguage: 'en'
+      });
+
+      expect(updateAgentState).toHaveBeenCalledWith('topic_economy', 'thinking');
+      expect(updateAgentState).not.toHaveBeenCalledWith('topic_politics', 'thinking');
+      expect(updateAgentState).toHaveBeenCalledWith('topic_weather', 'thinking');
+      expect(finalState.topicInsights.politics).toBeUndefined();
+      expect(finalState.publishedArticles.length).toBeGreaterThan(0);
+    });
+
+    it('should route directly to translator when all specialists are disabled in topology', async () => {
+      const updateAgentState = vi.fn();
+      const topology = {
+        nodes: [
+          { id: 'topic_economy', active: false },
+          { id: 'topic_politics', active: false },
+          { id: 'topic_weather', active: false }
+        ]
+      };
+
+      const graph = createNewsroomGraph(() => {}, updateAgentState, topology);
+
+      const finalState = await graph.invoke({
+        topic: 'Global Breaking News Round-Up',
+        targetCategory: 'all',
+        targetRegion: 'Global',
+        targetLanguage: 'en'
+      });
+
+      expect(updateAgentState).not.toHaveBeenCalledWith('topic_economy', 'thinking');
+      expect(updateAgentState).not.toHaveBeenCalledWith('topic_politics', 'thinking');
+      expect(updateAgentState).not.toHaveBeenCalledWith('topic_weather', 'thinking');
+      expect(updateAgentState).toHaveBeenCalledWith('translator', 'thinking');
       expect(finalState.publishedArticles.length).toBeGreaterThan(0);
     });
   });

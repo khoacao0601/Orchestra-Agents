@@ -1024,6 +1024,7 @@ body {
   height: 640px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .inspector-tabs {
@@ -1050,17 +1051,32 @@ body {
   color: #818cf8;
 }
 
+.tab-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.agent-cards-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .terminal-box {
   flex: 1;
+  min-height: 0;
   background: #050811;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: var(--radius-sm);
   padding: 1rem;
-  font-family: 'Courier New', Courier, monospace;
-  font-size: 0.78rem;
-  color: #10b981;
+  font-family: 'Cascadia Code', 'Consolas', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-size: 0.85rem;
+  color: #e2e8f0;
   overflow-y: auto;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .log-line {
@@ -1068,10 +1084,10 @@ body {
   word-break: break-word;
 }
 
-.log-line.system-log { color: #64748b; }
-.log-line.thinking { color: #f59e0b; }
-.log-line.completed { color: #10b981; }
-.log-line.error { color: #ef4444; }
+.log-line.system-log { color: #94a3b8; }
+.log-line.thinking { color: #fbbf24; }
+.log-line.completed { color: #34d399; }
+.log-line.error { color: #f87171; }
 
 @media (max-width: 1024px) {
   .workspace-grid {

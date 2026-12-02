@@ -1,9 +1,18 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { createNewsroomGraph } from '../langgraph/newsroomGraph.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_STATE_FILE = path.resolve(__dirname, '..', 'data', 'newsroom-state.json');
+
 export class NewsOrchestrator {
-  constructor(broadcastCallback = () => {}) {
+  constructor(broadcastCallback = () => {}, options = {}) {
     this.broadcast = broadcastCallback;
     this.isRunning = false;
+    this.pendingRun = null;
+    this.stateFilePath = options.stateFilePath || DEFAULT_STATE_FILE;
     
     // Store latest published articles in memory for immediate reader rendering
     this.latestArticles = [];
@@ -30,6 +39,46 @@ export class NewsOrchestrator {
         { from: 'translator', to: 'journalist_publisher' }
       ]
     };
+
+    this.loadState();
+  }
+
+  loadState() {
+    try {
+      if (!fs.existsSync(this.stateFilePath)) {
+        return;
+      }
+      const raw = fs.readFileSync(this.stateFilePath, 'utf8');
+      if (!raw.trim()) {
+        return;
+      }
+      const saved = JSON.parse(raw);
+      if (Array.isArray(saved.latestArticles)) {
+        this.latestArticles = saved.latestArticles;
+      }
+      if (saved.agentTopology && Array.isArray(saved.agentTopology.nodes)) {
+        this.agentTopology = saved.agentTopology;
+      }
+    } catch (err) {
+      console.warn(`[NewsOrchestrator] Failed to load persisted state from ${this.stateFilePath}:`, err.message);
+    }
+  }
+
+  saveState() {
+    try {
+      fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
+      const payload = JSON.stringify(
+        {
+          latestArticles: this.latestArticles,
+          agentTopology: this.agentTopology
+        },
+        null,
+        2
+      );
+      fs.writeFileSync(this.stateFilePath, payload, 'utf8');
+    } catch (err) {
+      console.warn(`[NewsOrchestrator] Failed to save persisted state to ${this.stateFilePath}:`, err.message);
+    }
   }
 
   log(data) {
@@ -58,6 +107,7 @@ export class NewsOrchestrator {
   updateTopology(newTopology) {
     if (newTopology && newTopology.nodes) {
       this.agentTopology = newTopology;
+      this.saveState();
       this.broadcast({
         type: 'topology_updated',
         payload: this.agentTopology
@@ -69,12 +119,52 @@ export class NewsOrchestrator {
     return this.latestArticles;
   }
 
-  async runNewsPipeline({ topic = 'Global Breaking News Today', category = 'all', region = 'Global', language = 'en' }) {
+  async runNewsPipeline(params = {}) {
     if (this.isRunning) {
-      throw new Error('AI Agent Orchestra pipeline is already running...');
+      if (!this.pendingRun) {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        this.pendingRun = { params, promise, resolve, reject };
+      } else {
+        this.pendingRun.params = params;
+      }
+      return this.pendingRun.promise;
     }
 
     this.isRunning = true;
+    try {
+      return await this._executePipeline(params);
+    } finally {
+      this._drainPendingRun();
+    }
+  }
+
+  _drainPendingRun() {
+    if (!this.pendingRun) {
+      this.isRunning = false;
+      return;
+    }
+
+    const next = this.pendingRun;
+    this.pendingRun = null;
+
+    this._executePipeline(next.params).then(
+      (result) => {
+        this._drainPendingRun();
+        next.resolve(result);
+      },
+      (err) => {
+        this._drainPendingRun();
+        next.reject(err);
+      }
+    );
+  }
+
+  async _executePipeline({ topic = 'Global Breaking News Today', category = 'all', region = 'Global', language = 'en' } = {}) {
     this.broadcast({
       type: 'news_pipeline_started',
       payload: { topic, category, region, language, timestamp: new Date().toISOString() }
@@ -88,10 +178,11 @@ export class NewsOrchestrator {
         message: `Initializing LangGraph StateGraph pipeline for topic: "${topic}" [Region: ${region}, Language: ${language}]`
       });
 
-      // Build & compile graph with real-time logger callbacks
+      // Build & compile graph with real-time logger callbacks and current topology
       const graph = createNewsroomGraph(
         (logData) => this.log(logData),
-        (agentId, status, payload) => this.updateAgentState(agentId, status, payload)
+        (agentId, status, payload) => this.updateAgentState(agentId, status, payload),
+        this.agentTopology
       );
 
       // Invoke LangGraph execution
@@ -105,8 +196,9 @@ export class NewsOrchestrator {
       const finalState = await graph.invoke(initialInput);
       const publishedArticles = finalState.publishedArticles || [];
 
-      // Store in memory
+      // Store in memory and persist to disk
       this.latestArticles = publishedArticles;
+      this.saveState();
 
       // Broadcast published articles to all connected clients (Reader Portal + Admin Dashboard)
       this.broadcast({
@@ -139,8 +231,6 @@ export class NewsOrchestrator {
       });
       this.broadcast({ type: 'news_pipeline_error', payload: err.message });
       throw err;
-    } finally {
-      this.isRunning = false;
     }
   }
 }

@@ -1,6 +1,6 @@
 import Parser from 'rss-parser';
 import { BaseAgent } from './BaseAgent.js';
-import { spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -46,6 +46,64 @@ export class WebScoutAgent extends BaseAgent {
   }
 
   /**
+   * Executes a Python script asynchronously with stdin payload and timeout protection.
+   * Kills the child process if it exceeds timeoutMs.
+   */
+  runPythonScript(scriptPath, payload, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      const child = spawn('python', [scriptPath], {
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill();
+        } catch {
+          // Ignore errors if process already exited
+        }
+        reject(new Error(`Python script timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      child.stdout?.on('data', (chunk) => {
+        stdout += chunk.toString('utf-8');
+      });
+
+      child.stderr?.on('data', (chunk) => {
+        stderr += chunk.toString('utf-8');
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve(stdout);
+        } else {
+          reject(new Error(`Python exited with code ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
+        }
+      });
+
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child exits before consuming stdin
+      });
+      child.stdin?.end(payload);
+    });
+  }
+
+  /**
    * Applies 🛡️ fact-checking-skill to raw articles
    * Cross-references claims against Wikipedia API, Google Fact Check API, and heuristic fake-news detection.
    */
@@ -62,18 +120,14 @@ export class WebScoutAgent extends BaseAgent {
 
     let verifiedArticles = null;
 
-    // Try executing Python skill script first
+    // Try executing Python skill script asynchronously first
     if (fs.existsSync(pythonScriptPath)) {
       try {
         const payload = JSON.stringify({ articles });
-        const result = spawnSync('python', [pythonScriptPath], {
-          input: payload,
-          encoding: 'utf-8',
-          timeout: 8000
-        });
+        const stdout = await this.runPythonScript(pythonScriptPath, payload, 8000);
 
-        if (result.status === 0 && result.stdout) {
-          const parsed = JSON.parse(result.stdout);
+        if (stdout) {
+          const parsed = JSON.parse(stdout);
           verifiedArticles = parsed.articles;
           onLog({
             agentId: this.id,

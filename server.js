@@ -93,17 +93,39 @@ wss.on('connection', (ws) => {
     }
   }));
 
+  function isAuthorizedAdmin(data) {
+    const adminToken = process.env.ADMIN_TOKEN;
+    if (!adminToken) {
+      return true;
+    }
+    return data?.token === adminToken;
+  }
+
   ws.on('message', async (message) => {
     try {
       const data = JSON.parse(message.toString());
 
       if (data.type === 'start_news_pipeline') {
+        if (!isAuthorizedAdmin(data)) {
+          ws.send(JSON.stringify({
+            type: 'news_pipeline_error',
+            payload: 'Unauthorized: invalid or missing admin token'
+          }));
+          return;
+        }
         const { topic = 'Global Breaking News', category = 'all', region = 'Global', language = 'en' } = data.payload || {};
         console.log('[Orchestrator] Starting LangGraph News Pipeline for:', topic);
         await newsOrchestrator.runNewsPipeline({ topic, category, region, language });
       }
 
       if (data.type === 'update_topology') {
+        if (!isAuthorizedAdmin(data)) {
+          ws.send(JSON.stringify({
+            type: 'news_pipeline_error',
+            payload: 'Unauthorized: invalid or missing admin token'
+          }));
+          return;
+        }
         console.log('[Orchestrator] Admin updated agent topology.');
         newsOrchestrator.updateTopology(data.payload);
       }
