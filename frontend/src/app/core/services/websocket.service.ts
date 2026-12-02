@@ -1,12 +1,16 @@
-import { Injectable } from '@angular/core';
+import { Injectable, OnDestroy } from '@angular/core';
 import { BehaviorSubject } from 'rxjs';
 import { Article, ArticleComment, Topology, LogEntry } from '../models/news.model';
 
 @Injectable({
   providedIn: 'root'
 })
-export class WebSocketService {
+export class WebSocketService implements OnDestroy {
+  private static readonly MAX_LOGS = 200;
+
   private socket!: WebSocket;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private isDestroyed = false;
 
   public articles$ = new BehaviorSubject<Article[]>([]);
   public topology$ = new BehaviorSubject<Topology | null>(null);
@@ -22,7 +26,29 @@ export class WebSocketService {
     this.initWebSocket();
   }
 
+  public ngOnDestroy(): void {
+    this.isDestroyed = true;
+    this.clearReconnectTimer();
+    if (this.socket) {
+      this.socket.onclose = null;
+      this.socket.close();
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   private initWebSocket(): void {
+    if (this.isDestroyed) {
+      return;
+    }
+
+    this.clearReconnectTimer();
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.host.includes(':4200') ? 'localhost:3006' : window.location.host;
     const wsUrl = `${protocol}//${host}`;
@@ -30,6 +56,7 @@ export class WebSocketService {
     this.socket = new WebSocket(wsUrl);
 
     this.socket.onopen = () => {
+      this.clearReconnectTimer();
       console.log('[Angular WebSocket] Connected to backend server.');
       this.isConnected$.next(true);
       this.addLog('system-log', 'Connected to LangGraph Orchestra Server.');
@@ -46,8 +73,15 @@ export class WebSocketService {
 
     this.socket.onclose = () => {
       this.isConnected$.next(false);
+      if (this.isDestroyed) {
+        return;
+      }
       this.addLog('error', 'Disconnected from server. Reconnecting in 3s...');
-      setTimeout(() => this.initWebSocket(), 3000);
+      this.clearReconnectTimer();
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.initWebSocket();
+      }, 3000);
     };
   }
 
@@ -227,6 +261,11 @@ export class WebSocketService {
     const time = new Date().toLocaleTimeString();
     const currentLogs = this.logs$.getValue();
     const newEntry: LogEntry = { type, message, timestamp: time };
-    this.logs$.next([...currentLogs, newEntry]);
+    const updatedLogs = [...currentLogs, newEntry];
+    this.logs$.next(
+      updatedLogs.length > WebSocketService.MAX_LOGS
+        ? updatedLogs.slice(-WebSocketService.MAX_LOGS)
+        : updatedLogs
+    );
   }
 }

@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { EventEmitter } from 'events';
 import { WebScoutAgent } from '../../agents/WebScoutAgent.js';
 import * as configModule from '../../config.js';
 import Parser from 'rss-parser';
-import { spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import fs from 'fs';
 
 // Mock config module to control AI client behavior (null for Demo Mode)
@@ -14,14 +15,41 @@ vi.mock('../../config.js', async (importOriginal) => {
   };
 });
 
-// Mock child_process named export spawnSync
+// Mock child_process named export spawn
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    spawnSync: vi.fn(),
+    spawn: vi.fn(),
   };
 });
+
+function createMockChildProcess({ exitCode = 1, stdout = '', stderr = '', error = null, hang = false } = {}) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.stdin.end = vi.fn();
+  child.kill = vi.fn();
+
+  if (!hang) {
+    queueMicrotask(() => {
+      if (error) {
+        child.emit('error', error);
+        return;
+      }
+      if (stdout) {
+        child.stdout.emit('data', Buffer.from(stdout, 'utf-8'));
+      }
+      if (stderr) {
+        child.stderr.emit('data', Buffer.from(stderr, 'utf-8'));
+      }
+      child.emit('close', exitCode);
+    });
+  }
+
+  return child;
+}
 
 describe('WebScoutAgent', () => {
   let agent;
@@ -31,8 +59,8 @@ describe('WebScoutAgent', () => {
     vi.useFakeTimers();
     // Default to Demo simulation mode
     vi.mocked(configModule.getAiClient).mockReturnValue(null);
-    // Default spawnSync to non-zero exit code so fallbacks trigger unless explicitly mocked
-    vi.mocked(spawnSync).mockReturnValue({ status: 1, stdout: '', stderr: '', error: null });
+    // Default spawn to non-zero exit code so fallbacks trigger unless explicitly mocked
+    vi.mocked(spawn).mockImplementation(() => createMockChildProcess({ exitCode: 1 }));
     agent = new WebScoutAgent();
   });
 
@@ -101,7 +129,7 @@ describe('WebScoutAgent', () => {
       }
     ];
 
-    it('should execute Python script when fact_checker.py exists and spawnSync succeeds', async () => {
+    it('should execute Python script asynchronously when fact_checker.py exists and spawn succeeds', async () => {
       vi.spyOn(fs, 'existsSync').mockReturnValue(true);
 
       const pythonOutput = JSON.stringify({
@@ -121,28 +149,64 @@ describe('WebScoutAgent', () => {
         ]
       });
 
-      vi.mocked(spawnSync).mockReturnValue({
-        status: 0,
-        stdout: pythonOutput,
-        stderr: '',
-        error: null
-      });
+      const mockChild = createMockChildProcess({ exitCode: 0, stdout: pythonOutput });
+      vi.mocked(spawn).mockReturnValue(mockChild);
 
       const logs = [];
       const verified = await agent.applyFactCheckingSkill(sampleRawArticles, (l) => logs.push(l));
 
+      expect(spawn).toHaveBeenCalledWith(
+        'python',
+        [expect.stringContaining('fact_checker.py')],
+        expect.objectContaining({ stdio: ['pipe', 'pipe', 'pipe'] })
+      );
+      expect(mockChild.stdin.end).toHaveBeenCalledWith(JSON.stringify({ articles: sampleRawArticles }));
       expect(verified).toHaveLength(2);
       expect(verified[0].trustScore).toBe(92);
       expect(verified[0].factCheckRating).toBe('Verified');
       expect(logs.some(l => l.message.includes('Successfully executed Python engine'))).toBe(true);
     });
 
-    it('should fallback to JavaScript heuristic verification engine if Python execution fails or script missing', async () => {
+    it('should kill Python process after 8000ms timeout and fallback to JS heuristic engine', async () => {
+      vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      const mockChild = createMockChildProcess({ hang: true });
+      vi.mocked(spawn).mockReturnValue(mockChild);
+
+      const logs = [];
+      const verifyPromise = agent.applyFactCheckingSkill(sampleRawArticles, (l) => logs.push(l));
+
+      await vi.advanceTimersByTimeAsync(8000);
+      const verified = await verifyPromise;
+
+      expect(mockChild.kill).toHaveBeenCalledTimes(1);
+      expect(verified).toHaveLength(2);
+      expect(verified[0].trustScore).toBeGreaterThanOrEqual(85);
+      expect(verified[0].factCheckRating).toBe('Verified');
+      expect(verified[1].warnings).toContain('Sensationalist keywords detected in claim');
+      expect(logs.some(l => l.message.includes('Audit Complete'))).toBe(true);
+    });
+
+    it('should fallback to JS heuristic engine when spawn emits an error event', async () => {
+      vi.spyOn(fs, 'existsSync').mockReturnValue(true);
+      const mockChild = createMockChildProcess({ error: new Error('spawn python ENOENT') });
+      vi.mocked(spawn).mockReturnValue(mockChild);
+
+      const logs = [];
+      const verified = await agent.applyFactCheckingSkill(sampleRawArticles, (l) => logs.push(l));
+
+      expect(verified).toHaveLength(2);
+      expect(verified[0].factCheckRating).toBe('Verified');
+      expect(verified[1].warnings).toContain('Sensationalist keywords detected in claim');
+      expect(logs.some(l => l.message.includes('Audit Complete'))).toBe(true);
+    });
+
+    it('should fallback to JavaScript heuristic verification engine if script is missing', async () => {
       vi.spyOn(fs, 'existsSync').mockReturnValue(false);
 
       const logs = [];
       const verified = await agent.applyFactCheckingSkill(sampleRawArticles, (l) => logs.push(l));
 
+      expect(spawn).not.toHaveBeenCalled();
       expect(verified).toHaveLength(2);
 
       // Article 1: Tier-1 source (Reuters) + numerical stat ($50B) -> high trust score

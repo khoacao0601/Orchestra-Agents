@@ -32,7 +32,7 @@ export const NewsroomStateAnnotation = Annotation.Root({
     default: () => []
   }),
   topicInsights: Annotation({
-    reducer: (x, y) => y ?? x,
+    reducer: (x, y) => ({ ...x, ...(y ?? {}) }),
     default: () => ({})
   }),
   translatedArticles: Annotation({

@@ -7,11 +7,27 @@ import { TranslatorAgent } from '../agents/TranslatorAgent.js';
 import { JournalistPublisherAgent } from '../agents/JournalistPublisherAgent.js';
 
 /**
+ * Check if a node is active in the optional topology configuration.
+ * Defaults to true when topology is null or the node is not listed.
+ * @param {object|null} topology
+ * @param {string} nodeId
+ * @returns {boolean}
+ */
+function isNodeActive(topology, nodeId) {
+  if (!topology || !Array.isArray(topology.nodes)) {
+    return true;
+  }
+  const node = topology.nodes.find((n) => n.id === nodeId);
+  return node ? node.active !== false : true;
+}
+
+/**
  * Build and compile the LangGraph Newsroom StateGraph
  * @param {Function} broadcastLog Callback to stream agent logs real-time via WebSockets
  * @param {Function} updateAgentState Callback to stream agent node status updates
+ * @param {object|null} topology Optional topology config with active/inactive node flags
  */
-export function createNewsroomGraph(broadcastLog = () => {}, updateAgentState = () => {}) {
+export function createNewsroomGraph(broadcastLog = () => {}, updateAgentState = () => {}, topology = null) {
   // Instantiating agents
   const scout = new WebScoutAgent();
   const regionFilter = new RegionFilterAgent();
@@ -48,50 +64,52 @@ export function createNewsroomGraph(broadcastLog = () => {}, updateAgentState = 
     };
   };
 
-  // Node 3A: Economy Specialist Node
-  const economyNode = async (state) => {
-    updateAgentState('topic_economy', 'thinking');
-    const econArticles = state.filteredArticles.filter(
-      (a) => a.rawCategory?.toLowerCase().includes('econ') || state.targetCategory === 'economy' || state.targetCategory === 'all'
-    );
-    const articlesToProcess = econArticles.length > 0 ? econArticles : state.filteredArticles;
-    const econAnalyzed = await economySpecialist.analyzeArticles(articlesToProcess, logHelper);
-    updateAgentState('topic_economy', 'completed', { count: econAnalyzed.length });
+  /**
+   * Build a topic specialist node that filters by category without duplicating
+   * all filteredArticles across specialists when targetCategory is 'all'.
+   */
+  const createSpecialistNode = (nodeId, insightKey, specialist, categoryPredicate) => async (state) => {
+    updateAgentState(nodeId, 'thinking');
+    const isAll = !state.targetCategory || state.targetCategory.toLowerCase() === 'all';
+    const matchingArticles = state.filteredArticles.filter(categoryPredicate);
+    const articlesToProcess = matchingArticles.length > 0
+      ? matchingArticles
+      : (isAll ? [] : state.filteredArticles);
+
+    const analyzed = articlesToProcess.length > 0
+      ? await specialist.analyzeArticles(articlesToProcess, logHelper)
+      : [];
+
+    updateAgentState(nodeId, 'completed', { count: analyzed.length });
     return {
-      topicInsights: { ...state.topicInsights, economy: econAnalyzed },
-      activeNodes: { topic_economy: 'completed' }
+      topicInsights: { [insightKey]: analyzed },
+      activeNodes: { [nodeId]: 'completed' }
     };
   };
+
+  // Node 3A: Economy Specialist Node
+  const economyNode = createSpecialistNode(
+    'topic_economy',
+    'economy',
+    economySpecialist,
+    (a) => a.rawCategory?.toLowerCase().includes('econ')
+  );
 
   // Node 3B: Politics Specialist Node
-  const politicsNode = async (state) => {
-    updateAgentState('topic_politics', 'thinking');
-    const polArticles = state.filteredArticles.filter(
-      (a) => a.rawCategory?.toLowerCase().includes('politic') || state.targetCategory === 'politics' || state.targetCategory === 'all'
-    );
-    const articlesToProcess = polArticles.length > 0 ? polArticles : state.filteredArticles;
-    const polAnalyzed = await politicsSpecialist.analyzeArticles(articlesToProcess, logHelper);
-    updateAgentState('topic_politics', 'completed', { count: polAnalyzed.length });
-    return {
-      topicInsights: { ...state.topicInsights, politics: polAnalyzed },
-      activeNodes: { topic_politics: 'completed' }
-    };
-  };
+  const politicsNode = createSpecialistNode(
+    'topic_politics',
+    'politics',
+    politicsSpecialist,
+    (a) => a.rawCategory?.toLowerCase().includes('politic')
+  );
 
   // Node 3C: Weather Specialist Node
-  const weatherNode = async (state) => {
-    updateAgentState('topic_weather', 'thinking');
-    const weatherArticles = state.filteredArticles.filter(
-      (a) => a.rawCategory?.toLowerCase().includes('weather') || a.rawCategory?.toLowerCase().includes('climate') || state.targetCategory === 'weather' || state.targetCategory === 'all'
-    );
-    const articlesToProcess = weatherArticles.length > 0 ? weatherArticles : state.filteredArticles;
-    const weatherAnalyzed = await weatherSpecialist.analyzeArticles(articlesToProcess, logHelper);
-    updateAgentState('topic_weather', 'completed', { count: weatherAnalyzed.length });
-    return {
-      topicInsights: { ...state.topicInsights, weather: weatherAnalyzed },
-      activeNodes: { topic_weather: 'completed' }
-    };
-  };
+  const weatherNode = createSpecialistNode(
+    'topic_weather',
+    'weather',
+    weatherSpecialist,
+    (a) => a.rawCategory?.toLowerCase().includes('weather') || a.rawCategory?.toLowerCase().includes('climate')
+  );
 
   // Node 4: Translator Node
   const translatorNode = async (state) => {
@@ -105,6 +123,18 @@ export function createNewsroomGraph(broadcastLog = () => {}, updateAgentState = 
     if (allAnalyzed.length === 0) {
       allAnalyzed = state.filteredArticles;
     }
+
+    // Deduplicate by article id/title as a safeguard
+    const seenIds = new Set();
+    const seenTitles = new Set();
+    allAnalyzed = allAnalyzed.filter((art) => {
+      if (!art) return false;
+      if (art.id && seenIds.has(art.id)) return false;
+      if (art.title && seenTitles.has(art.title)) return false;
+      if (art.id) seenIds.add(art.id);
+      if (art.title) seenTitles.add(art.title);
+      return true;
+    });
 
     const translatedArticles = await translator.translateArticles(allAnalyzed, state.targetLanguage, logHelper);
     updateAgentState('translator', 'completed', { count: translatedArticles.length });
@@ -139,49 +169,40 @@ export function createNewsroomGraph(broadcastLog = () => {}, updateAgentState = 
   workflow.addEdge(START, 'webScout');
   workflow.addEdge('webScout', 'regionFilter');
 
-  // Conditional Edge routing based on target category
+  // Conditional Edge routing based on target category and active topology nodes
   workflow.addConditionalEdges(
     'regionFilter',
     (state) => {
       const cat = (state.targetCategory || 'all').toLowerCase();
-      if (cat === 'economy') return 'economySpecialist';
-      if (cat === 'politics') return 'politicsSpecialist';
-      if (cat === 'weather') return 'weatherSpecialist';
-      // If 'all', route to economySpecialist, politicsSpecialist, weatherSpecialist in sequence or parallel
-      return 'economySpecialist';
+      const specialistMap = {
+        economy: { graphNode: 'economySpecialist', topologyId: 'topic_economy' },
+        politics: { graphNode: 'politicsSpecialist', topologyId: 'topic_politics' },
+        weather: { graphNode: 'weatherSpecialist', topologyId: 'topic_weather' }
+      };
+
+      if (specialistMap[cat]) {
+        const { graphNode, topologyId } = specialistMap[cat];
+        return isNodeActive(topology, topologyId) ? graphNode : 'translator';
+      }
+
+      // When 'all', fan out in parallel to all active specialists
+      const activeSpecialists = Object.values(specialistMap)
+        .filter(({ topologyId }) => isNodeActive(topology, topologyId))
+        .map(({ graphNode }) => graphNode);
+
+      return activeSpecialists.length > 0 ? activeSpecialists : 'translator';
     },
     {
       economySpecialist: 'economySpecialist',
       politicsSpecialist: 'politicsSpecialist',
-      weatherSpecialist: 'weatherSpecialist'
-    }
-  );
-
-  // Topic Specialist chaining
-  workflow.addConditionalEdges(
-    'economySpecialist',
-    (state) => {
-      if (state.targetCategory === 'all') return 'politicsSpecialist';
-      return 'translator';
-    },
-    {
-      politicsSpecialist: 'politicsSpecialist',
-      translator: 'translator'
-    }
-  );
-
-  workflow.addConditionalEdges(
-    'politicsSpecialist',
-    (state) => {
-      if (state.targetCategory === 'all') return 'weatherSpecialist';
-      return 'translator';
-    },
-    {
       weatherSpecialist: 'weatherSpecialist',
       translator: 'translator'
     }
   );
 
+  // Fan-in all specialists directly to translator
+  workflow.addEdge('economySpecialist', 'translator');
+  workflow.addEdge('politicsSpecialist', 'translator');
   workflow.addEdge('weatherSpecialist', 'translator');
   workflow.addEdge('translator', 'publisher');
   workflow.addEdge('publisher', END);
